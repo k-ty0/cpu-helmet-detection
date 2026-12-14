@@ -52,7 +52,7 @@ class Cascade:
     """
 
     def __init__(self, person_model=PERSON_MODEL, helmet_model=HELMET_MODEL, top_ratio=0.85, pad=0.1,
-                 person_conf=0.4, helmet_conf=0.25):
+                 person_conf=0.4, helmet_conf=0.25, safety=0.5):
         # task="detect": 변환한 모델은 어떤 일(물체 감지)을 하는지 파일만으로는 몰라서 알려줘요
         self.person = YOLO(str(person_model), task="detect")
         self.helmet = YOLO(str(helmet_model), task="detect")
@@ -61,6 +61,12 @@ class Cascade:
         self.person_conf = person_conf
         # 안전모 모델 기준은 기존(0.4)보다 낮게: 이미 '사람이 있는 곳'만 보니까 조금 낮춰도 오탐이 적어요
         self.helmet_conf = helmet_conf
+        # 안전 우선 규칙: 한 사람 안에서 no_helmet 이 이 확신도 이상 나오면,
+        # helmet 확신도가 더 높아도 no_helmet 으로 판단해요. (1.0 이상이면 규칙 끔)
+        # 기본 0.5: eval 실험에서 0.3~0.5 중 no_helmet 맞힘은 같고(110/179) 잘못 경고·오탐이 가장 적었어요
+        # 이유: 잘라낸 사진에서 모델이 helmet 0.76 + no_helmet 0.60 을 같이 낸 장면(mixkit_1440)이 있었는데,
+        #       안전모 안 쓴 사람을 놓치는 게 쓴 사람을 한 번 더 경고하는 것보다 훨씬 위험해요.
+        self.safety = safety
 
     def head_region(self, person_box, frame_shape):
         """사람 박스에서 머리 영역(자를 곳)의 좌표를 계산해요. 화면 밖으로 나가지 않게 잘라 줘요."""
@@ -91,13 +97,17 @@ class Cascade:
             heads = get_boxes(self.helmet(crop, conf=self.helmet_conf, verbose=False)[0])
             # 잘라낸 곳에 옆 사람 머리가 같이 들어올 수 있어서,
             # 머리 중심이 '이 사람 박스의 가로 범위' 안에 있는 것만 후보로 써요
-            best = None
+            cands = []  # 이 사람의 머리 후보들
             for (hx1, hy1, hx2, hy2), cls, conf in heads:
                 # 잘라낸 사진 속 좌표 -> 원래 화면 좌표 (잘라낸 곳의 왼쪽 위 좌표를 더해요)
                 box = [hx1 + cx1, hy1 + cy1, hx2 + cx1, hy2 + cy1]
                 mid_x = (box[0] + box[2]) / 2
-                if pbox[0] <= mid_x <= pbox[2] and (best is None or conf > best[2]):
-                    best = (box, cls, conf)  # 확신도가 가장 높은 머리 하나만
+                if pbox[0] <= mid_x <= pbox[2]:
+                    cands.append((box, cls, conf))
+            # 안전 우선: no_helmet 후보 중 확신도가 safety 이상인 게 있으면 그걸 골라요
+            risky = [c for c in cands if self.names[c[1]] == "no_helmet" and c[2] >= self.safety]
+            pool = risky or cands  # risky 가 비어 있으면 모든 후보 중에서
+            best = max(pool, key=lambda c: c[2]) if pool else None  # 확신도가 가장 높은 머리 하나
             if best is None:
                 out.append((pbox, None, "check", pconf))  # 사람은 있는데 머리 판단 없음 -> 확인 필요
             else:
@@ -189,6 +199,14 @@ def score(preds, heads, H, small_ratio):
     for pbox, _ in preds:  # 어떤 정답 머리와도 안 겹치면 오탐
         if all(iou(pbox, g) < 0.5 for g, _ in heads):
             s["fp"] += 1
+    # 안전에 가장 중요한 두 숫자
+    #   no_helmet 맞힘 : 정답이 no_helmet 인 머리를 no_helmet 으로 잡은 수 (놓치면 위험!)
+    #   잘못 경고      : 정답이 helmet 인 머리를 no_helmet 으로 판단한 수 (괜히 경고음이 울려요)
+    s["nh_gt"] = sum(n == "no_helmet" for _, n in heads)
+    s["nh_hit"] = sum(n == "no_helmet" and any(pn == "no_helmet" and iou(g, p) >= 0.5 for p, pn in preds)
+                      for g, n in heads)
+    s["false_alarm"] = sum(n == "helmet" and any(pn == "no_helmet" and iou(g, p) >= 0.5 for p, pn in preds)
+                           for g, n in heads)
     return s
 
 
@@ -197,7 +215,10 @@ def evaluate(args):
     images = sorted((PPE_DIR / "images" / "val").glob("*.jpg"))
     single = YOLO(str(HELMET_MODEL), task="detect")
     cas = Cascade()
-    methods = ["기존 1단계 (conf 0.4)"] + [f"2단계 위쪽 {int(r * 100)}%" for r in args.ratios]
+    # 실험할 조합: (자르는 비율, 안전 우선 기준). 안전 우선 기준이 1.0 이상이면 규칙 끔
+    combos = [(r, s) for r in args.ratios for s in args.safety]
+    methods = ["기존 1단계 (conf 0.4)"] + [
+        f"2단계 {int(r * 100)}% " + ("안전우선 끔" if s >= 1 else f"안전우선 {s}") for r, s in combos]
     total = {m: {} for m in methods}
     person_stats = {m: {"people": 0, "check": 0} for m in methods[1:]}
     for k, img_path in enumerate(images):
@@ -209,8 +230,8 @@ def evaluate(args):
         preds = [(b, single.names[c]) for b, c, _ in get_boxes(r)]
         results = {methods[0]: preds}
         # 2단계: 비율마다
-        for m, ratio in zip(methods[1:], args.ratios):
-            cas.top_ratio = ratio
+        for m, (ratio, safety) in zip(methods[1:], combos):
+            cas.top_ratio, cas.safety = ratio, safety
             out = cas(frame)
             results[m] = [(h, st) for _, h, st, _ in out if h is not None]
             person_stats[m]["people"] += len(out)
@@ -223,14 +244,16 @@ def evaluate(args):
 
     print(f"\n===== 검사용 사진 {len(images)}장, 정답 머리 {total[methods[0]]['gt']}개 "
           f"(작은 머리 = 사진 높이의 {args.small * 100:.0f}% 미만: {total[methods[0]]['gt_small']}개) =====")
-    print(f"{'방식':22s} {'맞힌 머리':>9s} {'작은 머리':>9s} {'오탐':>5s} {'정밀도':>6s} {'확인필요':>8s}")
+    print(f"{'방식':26s} {'맞힌 머리':>9s} {'작은 머리':>9s} {'오탐':>5s} {'정밀도':>6s} {'확인필요':>8s} "
+          f"{'no_helmet 맞힘':>14s} {'잘못 경고':>8s}")
     for m in methods:
         t = total[m]
         recall = f"{t['hit'] / t['gt'] * 100:.1f}%"
         small = f"{t['hit_small'] / max(t['gt_small'], 1) * 100:.1f}%"
         prec = f"{(t['pred'] - t['fp']) / max(t['pred'], 1) * 100:.1f}%"
         chk = f"{person_stats[m]['check']}/{person_stats[m]['people']}" if m in person_stats else "-"
-        print(f"{m:22s} {recall:>9s} {small:>9s} {t['fp']:5d} {prec:>6s} {chk:>8s}")
+        nh = f"{t['nh_hit']}/{t['nh_gt']}"
+        print(f"{m:26s} {recall:>9s} {small:>9s} {t['fp']:5d} {prec:>6s} {chk:>8s} {nh:>14s} {t['false_alarm']:8d}")
     print("※ 맞힌 머리 = 정답 머리 중 위치(IoU≥0.5)와 클래스까지 맞힌 비율 (재현율)")
     print("※ 정밀도 = 예측한 머리 중 정답 머리 위치와 겹친 비율 (오탐이 적을수록 높아요)")
     print("※ 확인필요 = 찾은 사람 중 머리 판단이 안 나온 사람 수")
@@ -284,7 +307,9 @@ def main():
     parser.add_argument("--source", default="0", help="demo: 0=웹캠, 또는 사진/영상 경로")
     # 기본 0.85: eval 실험(검사용 사진 200장)에서 0.25~1.0 중 맞힌 머리·작은 머리·오탐이 가장 좋았어요
     parser.add_argument("--top-ratio", type=float, default=0.85, help="사람 박스 위쪽 몇 %%를 잘라 안전모 모델에 넣을지")
-    parser.add_argument("--ratios", type=float, nargs="+", default=[0.3, 0.4, 0.5], help="eval: 실험할 비율들")
+    parser.add_argument("--ratios", type=float, nargs="+", default=[0.85], help="eval: 실험할 자르는 비율들")
+    parser.add_argument("--safety", type=float, nargs="+", default=[1.0, 0.5, 0.4, 0.3],
+                        help="eval: 실험할 안전 우선 기준들 (1.0 = 규칙 끔)")
     parser.add_argument("--small", type=float, default=0.03, help="eval: 작은 머리 기준 (사진 높이 대비)")
     args = parser.parse_args()
     {"demo": demo, "eval": evaluate, "speed": speed}[args.job](args)
