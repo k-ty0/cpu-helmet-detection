@@ -11,6 +11,11 @@
     - 사람 추적: 사람마다 번호(#1, #2 ...)를 붙이고 위험했던 시간을 따로 재요 (--no-track 로 끄기)
     - 현장 통계: 화면 아래에 사람 수, 착용/미착용, 착용률 표시 (--no-stats 로 끄기)
     - 데모 GIF 저장: --save-gif 경로 (README 에 넣을 움직이는 그림, 영상 파일은 한 번만 재생)
+    - 2단계 감지: --cascade (사람을 먼저 찾고, 사람마다 잘라서 안전모 판단. cascade.py 참고)
+        멀리 있는 작은 사람을 더 잘 판단하지만, 사람 수만큼 모델을 더 돌려서 느려져요.
+        박스는 '사람 전체'에 그리고, 머리 판단이 안 된 사람은 노란색 CHECK(확인 필요)로 표시해요.
+        --zone-point foot : 구역 판단을 박스 가운데 대신 '발 위치'(사람 박스 아래 가운데)로 해요.
+                            (바닥에 구역을 그렸고 발이 화면에 보일 때만 추천. 기본은 박스 가운데)
 
 1) 먼저 위험 구역 정하기 (한 번만 하면 zone.json 에 저장돼요):
     .\\.venv\\Scripts\\python.exe 3_alert_system\\alert.py --setup
@@ -26,6 +31,10 @@
 영상 파일로 할 때 (첫 장면을 멈춰 놓고 구역을 그려요, 실행하면 영상이 반복 재생돼요):
     .\\.venv\\Scripts\\python.exe 3_alert_system\\alert.py --setup --source datasets\\videos\\mixkit_1459.mp4 --zone 3_alert_system\\zone_1459.json
     .\\.venv\\Scripts\\python.exe 3_alert_system\\alert.py --source datasets\\videos\\mixkit_1459.mp4 --zone 3_alert_system\\zone_1459.json
+
+2단계 감지로 실행 (사람 → 안전모):
+    .\\.venv\\Scripts\\python.exe 3_alert_system\\alert.py --source datasets\\videos\\mixkit_1459.mp4 --zone 3_alert_system\\zone_1459.json --cascade
+    (먼저 person_model.py export 로 사람 모델을 만들어 두어야 해요)
 
 README 데모 GIF 만들기 (경고 화면을 그대로 GIF 로 저장, 소리·기록은 끄고):
     .\\.venv\\Scripts\\python.exe 3_alert_system\\alert.py --source datasets\\videos\\mixkit_1459.mp4 --zone 3_alert_system\\zone_1459.json --save-gif images\\alert_demo.gif --no-sound --no-log
@@ -53,6 +62,7 @@ except ImportError:  # Windows 가 아니면 없어요 -> 소리 없이 화면 �
 ROOT = Path(__file__).resolve().parent.parent  # 저장소 맨 위 폴더
 sys.path.insert(0, str(ROOT / "1_train"))  # 1_train/webcam.py 의 함수를 가져다 쓰려고 경로 추가
 from webcam import get_boxes, iou, smooth_box  # noqa: E402 (경로를 추가한 뒤에 불러와야 해서 여기 있어요)
+from cascade import PERSON_MODEL, Cascade  # noqa: E402 (2단계 감지: 같은 폴더의 cascade.py)
 
 ZONE_FILE = Path(__file__).resolve().parent / "zone.json"  # 위험 구역 좌표를 저장할 파일
 LOG_DIR = Path(__file__).resolve().parent / "logs"  # 경고 기록(csv)과 사진을 저장할 폴더 (커밋 안 함)
@@ -62,6 +72,10 @@ WINDOW = "danger zone"
 
 # 색깔 (OpenCV 는 BGR 순서)
 RED, GREEN, YELLOW, GRAY = (0, 0, 255), (0, 200, 0), (0, 220, 255), (160, 160, 160)
+
+# 2단계 감지에서 쓰는 클래스 번호. 안전모 모델의 0, 1 에 '확인 필요'(2)를 하나 더 붙였어요.
+# 이렇게 번호로 맞춰 두면 깜박임 줄이기(smooth_box)의 색 투표에 그대로 넣을 수 있어요.
+CASCADE_NAMES = {0: "helmet", 1: "no_helmet", 2: "check"}
 
 
 def open_camera(source):
@@ -140,12 +154,15 @@ def load_zone(zone_file):
     return np.array(data["points"], np.int32)
 
 
-def in_zone(zone, box):
-    """박스(머리)의 중심점이 위험 구역 안에 있는지 확인해요.
+def in_zone(zone, box, point="center"):
+    """박스의 기준점이 위험 구역 안에 있는지 확인해요.
 
+    point="center": 박스 가운데 (기존 방식: 머리 박스의 중심)
+    point="foot"  : 박스 아래 가운데 (2단계 방식: 사람 박스의 발 위치 = 바닥에 서 있는 곳)
     cv2.pointPolygonTest: 점이 다각형 안이면 양수, 경계 위면 0, 밖이면 음수를 돌려줘요.
     """
-    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    cx = (box[0] + box[2]) / 2
+    cy = box[3] if point == "foot" else (box[1] + box[3]) / 2
     return cv2.pointPolygonTest(zone, (float(cx), float(cy)), False) >= 0
 
 
@@ -179,23 +196,29 @@ def draw_banner(frame, text, color):
     cv2.putText(frame, text, (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
 
 
-def draw_stats(frame, people):
+def draw_stats(frame, people, names):
     """화면 왼쪽 아래에 현장 통계(사람 수, 착용/미착용, 착용률)를 써요.
 
     미착용은 화면의 빨간 박스와 같은 기준(안전 우선 규칙 포함)으로 세요.
+    2단계 감지에서 머리 판단이 안 된 사람(check)은 착용으로 세지 않고 따로 세요.
+    착용률 = 착용 / (착용 + 미착용)  (판단이 안 된 사람은 빼고 계산)
     OpenCV 글자 함수는 한글을 못 써서 영어로 표시해요.
     """
     total = len(people)
     no_helmet = sum(risky for *_, risky in people)
-    helmet = total - no_helmet
+    check = sum(names[cls] == "check" and not risky for _, cls, *_, risky in people)
+    helmet = total - no_helmet - check
     in_zone_n = sum(inside for *_, inside, _ in people)
-    rate = f"{helmet / total * 100:.0f}%" if total else "-"  # 사람이 없으면 비율 대신 '-'
-    text = f"People {total} | Helmet {helmet} | No helmet {no_helmet} | Helmet rate {rate} | In zone {in_zone_n}"
+    judged = helmet + no_helmet
+    rate = f"{helmet / judged * 100:.0f}%" if judged else "-"  # 판단한 사람이 없으면 비율 대신 '-'
+    check_text = f" | Check {check}" if check else ""  # 확인 필요가 있을 때만 표시
+    text = (f"People {total} | Helmet {helmet} | No helmet {no_helmet}{check_text} | Helmet rate {rate} "
+            f"| In zone {in_zone_n}")
     h = frame.shape[0]
     (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)  # 글자가 차지할 크기
     cv2.rectangle(frame, (0, h - th - 20), (tw + 20, h), (40, 40, 40), -1)  # 글자 뒤 어두운 바탕
     cv2.putText(frame, text, (10, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-    return total, helmet
+    return judged, helmet
 
 
 class AlertLog:
@@ -283,7 +306,19 @@ def draw_zone(frame, zone, danger):
 
 def run(args):
     zone = load_zone(Path(args.zone))
-    model = YOLO(args.model, task="detect")
+    cas = None
+    if args.cascade:
+        # 2단계 감지: 사람 찾기·추적은 사람 모델이, 머리 판단은 Cascade.judge 가 해요
+        cas = Cascade(person_model=args.person_model, helmet_model=args.model, top_ratio=args.top_ratio,
+                      safety=args.safety)
+        model = cas.person
+        print("2단계 감지(사람 → 안전모) 모드")
+    else:
+        model = YOLO(args.model, task="detect")
+    # 구역 판단 기준점: 기본은 박스 가운데 (2단계면 사람 박스 가운데)
+    # foot(발 위치)은 발이 화면에 보일 때만 맞아요. 화면 아래에서 다리가 잘린 사람은 박스 아래 끝이
+    # 화면 끝이 되어서, mixkit_1459 에서는 가까운 사람이 구역 밖으로 잘못 판단됐어요. 그래서 기본은 center.
+    zone_point = args.zone_point or "center"
     cap = open_camera(args.source)
     is_file = not args.source.isdigit()
     print("실행 중... (ESC 또는 q: 종료)")
@@ -307,6 +342,10 @@ def run(args):
     last_ids = []  # last_boxes 와 같은 순서의 추적 번호들
     danger_time = {}  # 추적 번호 -> 위험 구역에서 안전모 없이 있었던 시간(초)
     seen_ids = set()  # 지금까지 화면에 나온 추적 번호들 (몇 명을 봤는지 세려고)
+    last_heads = []  # (2단계) last_boxes 와 같은 순서의 머리 박스들 (그림용)
+    det_times = []  # 장마다 감지(+머리 판단)에 걸린 시간(ms) -> 끝날 때 FPS 계산
+    # 2단계에서는 사람 모델에게 '사람(0번)만' 찾으라고 알려 줘요
+    det_kw = {"classes": [0]} if cas else {}
     while True:
         ok, frame = cap.read()
         if not ok:
@@ -318,16 +357,29 @@ def run(args):
                 frame_no, start = 0, time.perf_counter()
                 danger_since, alerting, prev_now = None, False, None  # 경고 상태도 처음부터
                 new_round, last_ids, danger_time = True, [], {}  # 추적 번호와 사람별 위험 시간도 처음부터
+                last_heads = []
                 continue
             break
+        t0 = time.perf_counter()
         if args.track:
             # track: 감지 + 추적. 앞 장면의 사람과 이어 붙여서 박스마다 번호(ID)를 붙여요.
             # persist=True: 앞 장면 기억을 이어 써요. 새 바퀴 첫 장면만 False 로 해서 기억을 새로 시작해요.
             result = model.track(frame, conf=args.conf, persist=not new_round, tracker=args.tracker,
-                                 verbose=False)[0]
+                                 verbose=False, **det_kw)[0]
         else:
-            result = model(frame, conf=args.conf, verbose=False)[0]  # 추적 없이 감지만
+            result = model(frame, conf=args.conf, verbose=False, **det_kw)[0]  # 추적 없이 감지만
         new_round = False
+
+        boxes = get_boxes(result)
+        heads = [None] * len(boxes)  # 머리 박스 (기존 방식은 박스 자체가 머리라서 따로 없음)
+        if cas:
+            # 2단계: 사람 박스마다 잘라서 머리 판단 -> 박스는 '사람 박스', 클래스는 그 사람의 판단 결과
+            judged = [cas.judge(frame, pbox) for pbox, _, _ in boxes]
+            heads = [h for h, _, _ in judged]
+            boxes = [(pbox, 2 if status == "check" else 1 if status == "no_helmet" else 0,
+                      conf if h is not None else pconf)
+                     for (pbox, _, pconf), (h, status, conf) in zip(boxes, judged)]
+        det_times.append((time.perf_counter() - t0) * 1000)
 
         # 시간 재기: 영상 파일은 '영상 속 시간'(몇 번째 장 / 초당 장 수)을 써요.
         # 컴퓨터가 영상보다 빨리 처리해도 1초는 영상 속 1초가 되게 하려고요.
@@ -340,7 +392,6 @@ def run(args):
         else:
             now = time.perf_counter()
 
-        boxes = get_boxes(result)
         ids = get_ids(result)  # boxes 와 같은 순서의 추적 번호 (추적을 안 하면 모두 None)
         seen_ids.update(i for i in ids if i is not None)
         history.append((now, boxes))
@@ -348,7 +399,7 @@ def run(args):
             history.popleft()
         recent = [h for h in history if now - h[0] <= args.smooth]  # 크기·색 정하기는 최근 smooth 초만
         if boxes:
-            last_boxes, last_ids, last_seen = boxes, ids, now
+            last_boxes, last_ids, last_heads, last_seen = boxes, ids, heads, now
         shown = []
         if last_boxes and now - last_seen <= args.hold:
             # zip: 두 목록을 같은 순서끼리 짝지어요 (박스, 그 박스의 번호)
@@ -356,11 +407,11 @@ def run(args):
 
         # 안전 우선 규칙: 최근 danger_window 초 동안 no_helmet 표가 danger_ratio 이상이면 '위험'
         # (안전모를 안 쓴 사람을 놓치는 것이, 쓴 사람을 한 번 더 경고하는 것보다 훨씬 위험하니까요)
-        names = result.names
+        names = CASCADE_NAMES if cas else result.names
         dt = now - prev_now if prev_now is not None else 0.0  # 직전 장면에서 지금까지 흐른 시간
         people = []  # (박스, 클래스, 확신도, 추적 번호, 구역 안인지, 위험인지)
         for xyxy, cls, conf, tid in shown:
-            inside = in_zone(zone, xyxy)
+            inside = in_zone(zone, xyxy, zone_point)
             risky = names[cls] == "no_helmet" or no_helmet_share(xyxy, history, names) >= args.danger_ratio
             if inside and risky and tid is not None:
                 danger_time[tid] = danger_time.get(tid, 0.0) + dt  # 이 사람의 위험 시간 쌓기
@@ -371,7 +422,9 @@ def run(args):
         counts["red"] += sum(inside and risky for *_, inside, risky in people)
         counts["green"] += sum(inside and not risky for *_, inside, risky in people)
 
-        for (x1, y1, x2, y2), cls, conf, tid, inside, risky in people:
+        # shown 은 last_boxes 와 같은 순서라서, 머리 박스(last_heads)와 짝지을 수 있어요
+        heads_shown = last_heads if shown else []
+        for k, ((x1, y1, x2, y2), cls, conf, tid, inside, risky) in enumerate(people):
             name = names[cls]
             tag = f"#{tid} " if tid is not None else ""  # 추적 번호 표시 (예: "#3 ")
             if not inside:
@@ -380,14 +433,21 @@ def run(args):
                 # 구역 안 + 안전모 안 씀(또는 의심). 이 사람이 위험했던 시간을 같이 보여 줘요
                 sec = f" {danger_time.get(tid, 0.0):.1f}s" if tid is not None else ""
                 color, label = RED, f"{tag}DANGER{sec}"
+            elif name == "check":
+                color, label = YELLOW, f"{tag}CHECK"  # (2단계) 구역 안 + 머리 판단 안 됨 -> 확인 필요
             else:
                 color, label = GREEN, f"{tag}{name} {conf:.2f}"  # 구역 안 + 안전모 씀
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cv2.putText(frame, label, (x1, max(y1 - 6, 12)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+            if k < len(heads_shown) and heads_shown[k] is not None:  # (2단계) 머리 박스는 얇게
+                hx1, hy1, hx2, hy2 = heads_shown[k]
+                cv2.rectangle(frame, (hx1, hy1), (hx2, hy2), color, 1)
+            if zone_point == "foot":  # 발 위치 기준이면 그 점을 찍어 보여 줘요
+                cv2.circle(frame, ((x1 + x2) // 2, y2), 5, color, -1)
 
         # 현장 통계 표시 (경고 사진에도 찍히게 경고 판단보다 먼저 그려요, 끝날 때 평균 착용률도 계산)
         if args.stats:
-            total, helmet = draw_stats(frame, people)
+            total, helmet = draw_stats(frame, people, names)
             counts["people"] += total
             counts["helmet"] += helmet
 
@@ -439,6 +499,11 @@ def run(args):
     print(f"\n===== 요약 ({counts['frames']}장) =====")
     print(f"구역 안 빨간 박스(위험): {counts['red']}개 / 구역 안 초록 박스(안전): {counts['green']}개")
     print(f"경고 {counts['alerts']}번, 경고가 울린 시간 총 {counts['alert_time']:.1f}초")
+    if len(det_times) > 10:
+        # 처음 10장은 준비(워밍업) 때문에 느려서 빼고, 중앙값(가운데 값)으로 계산해요
+        med = sorted(det_times[10:])[len(det_times[10:]) // 2]
+        mode = "2단계" if cas else "기존"
+        print(f"감지 속도({mode}): 1장 {med:.1f} ms, FPS {1000 / med:.1f} (화면 그리기·대기 제외)")
     if args.stats and counts["people"]:
         # 평균 착용률 = 모든 장면의 착용 박스 수 합 / 모든 장면의 사람 박스 수 합
         print(f"평균 착용률 {counts['helmet'] / counts['people'] * 100:.1f}% "
@@ -481,10 +546,24 @@ def main():
     parser.add_argument("--tracker", default="bytetrack.yaml", help="추적 방법 설정 (ultralytics 기본 ByteTrack)")
     parser.add_argument("--stats", action=argparse.BooleanOptionalAction, default=True,
                         help="화면 아래 현장 통계(사람 수, 착용률) 표시 켜기/끄기 (--no-stats 로 끄기)")
+    # ----- 2단계 감지(사람 → 안전모) 옵션 -----
+    parser.add_argument("--cascade", action="store_true",
+                        help="2단계 감지: 사람을 먼저 찾고 사람마다 안전모 판단 (먼 사람에 강하지만 느려요)")
+    parser.add_argument("--person-model", default=str(PERSON_MODEL), help="(2단계) 사람 모델")
+    parser.add_argument("--top-ratio", type=float, default=0.85,
+                        help="(2단계) 사람 박스 위쪽 몇 %%를 잘라 안전모 모델에 넣을지")
+    parser.add_argument("--safety", type=float, default=0.5,
+                        help="(2단계) 한 사람 안에서 no_helmet 이 이 확신도 이상이면 no_helmet 으로 판단")
+    parser.add_argument("--zone-point", choices=["center", "foot"],
+                        help="구역 판단 기준점: center=박스 가운데(기본), foot=사람 발 위치 "
+                             "(foot 은 --cascade 와 함께, 발이 화면에 보이는 카메라에서만 추천)")
     parser.add_argument("--save-gif", help="경고 화면을 GIF 로 저장할 경로 (예: images/alert_demo.gif)")
     parser.add_argument("--gif-fps", type=float, default=10, help="GIF 의 초당 장 수 (적을수록 용량이 작아요)")
     parser.add_argument("--gif-width", type=int, default=640, help="GIF 의 폭(픽셀)")
     args = parser.parse_args()
+    if args.zone_point == "foot" and not args.cascade:
+        # 기존 방식의 박스는 '머리'라서 아래 가운데가 발이 아니에요
+        raise SystemExit("--zone-point foot 은 --cascade 와 함께 써 주세요. (기존 방식은 머리 박스만 있어요)")
 
     if args.setup:
         setup_zone(args.source, Path(args.zone))

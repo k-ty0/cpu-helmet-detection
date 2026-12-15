@@ -82,37 +82,45 @@ class Cascade:
     def __call__(self, frame):
         """화면 한 장을 넣으면 사람마다 (사람 박스, 머리 박스, 상태, 확신도) 목록을 돌려줘요.
 
-        머리를 못 찾은 사람은 머리 박스가 None, 상태가 "check" 예요.
+        머리를 못 찾은 사람은 머리 박스가 None, 상태가 "check", 확신도는 사람 확신도예요.
         """
         # ① 사람 찾기 (classes=[0]: COCO 의 0번 = person 만 남기기)
         people = self.person(frame, classes=[0], conf=self.person_conf, verbose=False)[0]
         out = []
         for pbox, _, pconf in get_boxes(people):
-            cx1, cy1, cx2, cy2 = self.head_region(pbox, frame.shape)
-            if cx2 - cx1 < 8 or cy2 - cy1 < 8:  # 너무 작으면 판단 불가
-                out.append((pbox, None, "check", pconf))
-                continue
-            crop = frame[cy1:cy2, cx1:cx2]  # ② 머리 영역 잘라내기 (numpy 배열 자르기: [세로, 가로])
-            # ③ 잘라낸 사진에서 머리 찾기
-            heads = get_boxes(self.helmet(crop, conf=self.helmet_conf, verbose=False)[0])
-            # 잘라낸 곳에 옆 사람 머리가 같이 들어올 수 있어서,
-            # 머리 중심이 '이 사람 박스의 가로 범위' 안에 있는 것만 후보로 써요
-            cands = []  # 이 사람의 머리 후보들
-            for (hx1, hy1, hx2, hy2), cls, conf in heads:
-                # 잘라낸 사진 속 좌표 -> 원래 화면 좌표 (잘라낸 곳의 왼쪽 위 좌표를 더해요)
-                box = [hx1 + cx1, hy1 + cy1, hx2 + cx1, hy2 + cy1]
-                mid_x = (box[0] + box[2]) / 2
-                if pbox[0] <= mid_x <= pbox[2]:
-                    cands.append((box, cls, conf))
-            # 안전 우선: no_helmet 후보 중 확신도가 safety 이상인 게 있으면 그걸 골라요
-            risky = [c for c in cands if self.names[c[1]] == "no_helmet" and c[2] >= self.safety]
-            pool = risky or cands  # risky 가 비어 있으면 모든 후보 중에서
-            best = max(pool, key=lambda c: c[2]) if pool else None  # 확신도가 가장 높은 머리 하나
-            if best is None:
-                out.append((pbox, None, "check", pconf))  # 사람은 있는데 머리 판단 없음 -> 확인 필요
-            else:
-                out.append((pbox, best[0], self.names[best[1]], best[2]))
+            hbox, status, conf = self.judge(frame, pbox)  # ②③ 이 사람의 머리 판단
+            out.append((pbox, hbox, status, conf if hbox is not None else pconf))
         return out
+
+    def judge(self, frame, pbox):
+        """사람 박스 하나를 받아서 그 사람의 (머리 박스, 상태, 확신도)를 돌려줘요. (②③ 단계)
+
+        사람 찾기와 따로 떼어 둔 이유: alert.py 는 사람을 찾을 때 '추적'(사람마다 번호 붙이기)까지
+        해야 해서, 사람 찾기는 alert.py 가 하고 머리 판단만 이 함수에 맡겨요.
+        머리 판단이 안 되면 (None, "check", 0.0) 을 돌려줘요.
+        """
+        cx1, cy1, cx2, cy2 = self.head_region(pbox, frame.shape)
+        if cx2 - cx1 < 8 or cy2 - cy1 < 8:  # 너무 작으면 판단 불가
+            return None, "check", 0.0
+        crop = frame[cy1:cy2, cx1:cx2]  # ② 머리 영역 잘라내기 (numpy 배열 자르기: [세로, 가로])
+        # ③ 잘라낸 사진에서 머리 찾기
+        heads = get_boxes(self.helmet(crop, conf=self.helmet_conf, verbose=False)[0])
+        # 잘라낸 곳에 옆 사람 머리가 같이 들어올 수 있어서,
+        # 머리 중심이 '이 사람 박스의 가로 범위' 안에 있는 것만 후보로 써요
+        cands = []  # 이 사람의 머리 후보들
+        for (hx1, hy1, hx2, hy2), cls, conf in heads:
+            # 잘라낸 사진 속 좌표 -> 원래 화면 좌표 (잘라낸 곳의 왼쪽 위 좌표를 더해요)
+            box = [hx1 + cx1, hy1 + cy1, hx2 + cx1, hy2 + cy1]
+            mid_x = (box[0] + box[2]) / 2
+            if pbox[0] <= mid_x <= pbox[2]:
+                cands.append((box, cls, conf))
+        # 안전 우선: no_helmet 후보 중 확신도가 safety 이상인 게 있으면 그걸 골라요
+        risky = [c for c in cands if self.names[c[1]] == "no_helmet" and c[2] >= self.safety]
+        pool = risky or cands  # risky 가 비어 있으면 모든 후보 중에서
+        if not pool:
+            return None, "check", 0.0  # 사람은 있는데 머리 판단 없음 -> 확인 필요
+        box, cls, conf = max(pool, key=lambda c: c[2])  # 확신도가 가장 높은 머리 하나
+        return box, self.names[cls], conf
 
 
 def draw_cascade(frame, results):
